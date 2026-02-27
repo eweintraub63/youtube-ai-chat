@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { streamChat, chatWithCsvTools, CODE_KEYWORDS } from '../services/gemini';
+import { streamChat, chatWithCsvTools, chatWithYoutubeTools, buildUserContext, CODE_KEYWORDS } from '../services/gemini';
 import { parseCsvToRows, executeTool, computeDatasetSummary, enrichWithEngagement, buildSlimCsv } from '../services/csvTools';
+import { executeYoutubeTool } from '../services/youtubeTools';
+import { generateImage as apiGenerateImage } from '../services/mongoApi';
 import {
   getSessions,
   createSession,
@@ -11,6 +13,9 @@ import {
   loadMessages,
 } from '../services/mongoApi';
 import EngagementChart from './EngagementChart';
+import MetricChart from './MetricChart';
+import VideoCard from './VideoCard';
+import ImageLightbox from './ImageLightbox';
 import './Chat.css';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -20,7 +25,6 @@ const chatTitle = () => {
   return `Chat · ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 };
 
-// Encode a string to base64 safely (handles unicode/emoji in tweet text etc.)
 const toBase64 = (str) => {
   const bytes = new TextEncoder().encode(str);
   let binary = '';
@@ -33,20 +37,13 @@ const parseCSV = (text) => {
   if (!lines.length) return null;
   const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
   const rowCount = lines.length - 1;
-
-  // Short human-readable preview (header + first 5 rows) for context
   const preview = lines.slice(0, 6).join('\n');
-
-  // Full CSV as base64 — avoids ALL string-escaping issues in Python code execution
-  // (tweet text with quotes, apostrophes, emojis, etc. all break triple-quoted strings)
   const raw = text.length > 500000 ? text.slice(0, 500000) : text;
   const base64 = toBase64(raw);
   const truncated = text.length > 500000;
-
   return { headers, rowCount, preview, base64, truncated };
 };
 
-// Extract plain text from a message (for history only — never returns base64)
 const messageText = (m) => {
   if (m.parts) return m.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
   return m.content || '';
@@ -110,17 +107,23 @@ function StructuredParts({ parts }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export default function Chat({ username, onLogout }) {
+export default function Chat({ username, firstName, lastName, onLogout }) {
   const [sessions, setSessions] = useState([]);
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [images, setImages] = useState([]);
-  const [csvContext, setCsvContext] = useState(null);     // pending attachment chip
-  const [sessionCsvRows, setSessionCsvRows] = useState(null);    // parsed rows for JS tools
-  const [sessionCsvHeaders, setSessionCsvHeaders] = useState(null); // headers for tool routing
-  const [csvDataSummary, setCsvDataSummary] = useState(null);    // auto-computed column stats summary
-  const [sessionSlimCsv, setSessionSlimCsv] = useState(null);   // key-columns CSV string sent directly to Gemini
+  const [csvContext, setCsvContext] = useState(null);
+  const [sessionCsvRows, setSessionCsvRows] = useState(null);
+  const [sessionCsvHeaders, setSessionCsvHeaders] = useState(null);
+  const [csvDataSummary, setCsvDataSummary] = useState(null);
+  const [sessionSlimCsv, setSessionSlimCsv] = useState(null);
+  
+  // YouTube JSON state
+  const [jsonContext, setJsonContext] = useState(null);
+  const [sessionVideos, setSessionVideos] = useState(null);
+  const [jsonChannelName, setJsonChannelName] = useState(null);
+  
   const [streaming, setStreaming] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [openMenuId, setOpenMenuId] = useState(null);
@@ -129,16 +132,16 @@ export default function Chat({ username, onLogout }) {
   const inputRef = useRef(null);
   const abortRef = useRef(false);
   const fileInputRef = useRef(null);
-  // Set to true immediately before setActiveSessionId() is called during a send
-  // so the messages useEffect knows to skip the reload (streaming is in progress).
   const justCreatedSessionRef = useRef(false);
 
-  // On login: load sessions from DB; 'new' means an unsaved pending chat
+  // Build user context for personalization
+  const userContext = buildUserContext(firstName, lastName);
+
   useEffect(() => {
     const init = async () => {
       const list = await getSessions(username);
       setSessions(list);
-      setActiveSessionId('new'); // always start with a fresh empty chat on login
+      setActiveSessionId('new');
     };
     init();
   }, [username]);
@@ -148,8 +151,6 @@ export default function Chat({ username, onLogout }) {
       setMessages([]);
       return;
     }
-    // If a session was just created during an active send, messages are already
-    // in state and streaming is in progress — don't wipe them.
     if (justCreatedSessionRef.current) {
       justCreatedSessionRef.current = false;
       return;
@@ -179,6 +180,9 @@ export default function Chat({ username, onLogout }) {
     setCsvContext(null);
     setSessionCsvRows(null);
     setSessionCsvHeaders(null);
+    setJsonContext(null);
+    setSessionVideos(null);
+    setJsonChannelName(null);
   };
 
   const handleSelectSession = (sessionId) => {
@@ -189,6 +193,9 @@ export default function Chat({ username, onLogout }) {
     setCsvContext(null);
     setSessionCsvRows(null);
     setSessionCsvHeaders(null);
+    setJsonContext(null);
+    setSessionVideos(null);
+    setJsonChannelName(null);
   };
 
   const handleDeleteSession = async (sessionId, e) => {
@@ -227,15 +234,37 @@ export default function Chat({ username, onLogout }) {
     const files = [...e.dataTransfer.files];
 
     const csvFiles = files.filter((f) => f.name.endsWith('.csv') || f.type === 'text/csv');
+    const jsonFiles = files.filter((f) => f.name.endsWith('.json') || f.type === 'application/json');
     const imageFiles = files.filter((f) => f.type.startsWith('image/'));
 
+    // Handle JSON files (YouTube channel data)
+    if (jsonFiles.length > 0) {
+      const file = jsonFiles[0];
+      try {
+        const text = await fileToText(file);
+        const data = JSON.parse(text);
+        
+        if (data.videos && Array.isArray(data.videos)) {
+          setJsonContext({ name: file.name, videoCount: data.videos.length });
+          setSessionVideos(data.videos);
+          setJsonChannelName(data.channel_name || 'Unknown Channel');
+          // Store in localStorage for persistence
+          localStorage.setItem('youtube_channel_data', text);
+        } else {
+          console.error('Invalid JSON format: expected { videos: [...] }');
+        }
+      } catch (err) {
+        console.error('Failed to parse JSON:', err);
+      }
+    }
+
+    // Handle CSV files
     if (csvFiles.length > 0) {
       const file = csvFiles[0];
       const text = await fileToText(file);
       const parsed = parseCSV(text);
       if (parsed) {
         setCsvContext({ name: file.name, ...parsed });
-        // Parse rows, add computed engagement col, build summary + slim CSV
         const raw = parseCsvToRows(text);
         const { rows, headers } = enrichWithEngagement(raw.rows, raw.headers);
         setSessionCsvHeaders(headers);
@@ -245,6 +274,7 @@ export default function Chat({ username, onLogout }) {
       }
     }
 
+    // Handle images
     if (imageFiles.length > 0) {
       const newImages = await Promise.all(
         imageFiles.map(async (f) => ({
@@ -262,7 +292,24 @@ export default function Chat({ username, onLogout }) {
     e.target.value = '';
 
     const csvFiles = files.filter((f) => f.name.endsWith('.csv') || f.type === 'text/csv');
+    const jsonFiles = files.filter((f) => f.name.endsWith('.json') || f.type === 'application/json');
     const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+
+    if (jsonFiles.length > 0) {
+      const file = jsonFiles[0];
+      try {
+        const text = await fileToText(file);
+        const data = JSON.parse(text);
+        if (data.videos && Array.isArray(data.videos)) {
+          setJsonContext({ name: file.name, videoCount: data.videos.length });
+          setSessionVideos(data.videos);
+          setJsonChannelName(data.channel_name || 'Unknown Channel');
+          localStorage.setItem('youtube_channel_data', text);
+        }
+      } catch (err) {
+        console.error('Failed to parse JSON:', err);
+      }
+    }
 
     if (csvFiles.length > 0) {
       const text = await fileToText(csvFiles[0]);
@@ -277,6 +324,7 @@ export default function Chat({ username, onLogout }) {
         setSessionSlimCsv(buildSlimCsv(rows, headers));
       }
     }
+
     if (imageFiles.length > 0) {
       const newImages = await Promise.all(
         imageFiles.map(async (f) => ({
@@ -288,8 +336,6 @@ export default function Chat({ username, onLogout }) {
       setImages((prev) => [...prev, ...newImages]);
     }
   };
-
-  // ── Stop generation ─────────────────────────────────────────────────────────
 
   const handlePaste = async (e) => {
     const items = Array.from(e.clipboardData?.items || []);
@@ -320,47 +366,43 @@ export default function Chat({ username, onLogout }) {
 
   const handleSend = async () => {
     const text = input.trim();
-    if ((!text && !images.length && !csvContext) || streaming || !activeSessionId) return;
+    if ((!text && !images.length && !csvContext && !jsonContext) || streaming || !activeSessionId) return;
 
-    // Lazily create the session in DB on the very first message
     let sessionId = activeSessionId;
     if (sessionId === 'new') {
       const title = chatTitle();
-      const { id } = await createSession(username, 'lisa', title);
+      const { id } = await createSession(username, 'youtube-ai', title);
       sessionId = id;
-      justCreatedSessionRef.current = true; // tell useEffect to skip the reload
+      justCreatedSessionRef.current = true;
       setActiveSessionId(id);
-      setSessions((prev) => [{ id, agent: 'lisa', title, createdAt: new Date().toISOString(), messageCount: 0 }, ...prev]);
+      setSessions((prev) => [{ id, agent: 'youtube-ai', title, createdAt: new Date().toISOString(), messageCount: 0 }, ...prev]);
     }
 
-    // ── Routing intent (computed first so we know whether Python/base64 is needed) ──
-    // PYTHON_ONLY = things the client tools genuinely cannot produce
+    // ── Routing intent ──
     const PYTHON_ONLY_KEYWORDS = /\b(regression|scatter|histogram|seaborn|matplotlib|numpy|time.?series|heatmap|box.?plot|violin|distribut|linear.?model|logistic|forecast|trend.?line)\b/i;
     const wantPythonOnly = PYTHON_ONLY_KEYWORDS.test(text);
-    const wantCode = CODE_KEYWORDS.test(text) && !sessionCsvRows;
+    const wantCode = CODE_KEYWORDS.test(text) && !sessionCsvRows && !sessionVideos;
     const capturedCsv = csvContext;
-    const hasCsvInSession = !!sessionCsvRows || !!capturedCsv;
-    // Base64 is only worth sending when Gemini will actually run Python
-    const needsBase64 = !!capturedCsv && wantPythonOnly;
-    // Mode selection:
-    //   useTools        — CSV loaded + no Python needed → client-side JS tools (free, fast)
-    //   useCodeExecution — Python explicitly needed (regression, histogram, etc.)
-    //   else            — Google Search streaming (also used for "tell me about this file")
-    const useTools = !!sessionCsvRows && !wantPythonOnly && !wantCode && !capturedCsv;
+    const capturedJson = jsonContext;
+    
+    // Determine which tool set to use
+    const useYoutubeTools = !!sessionVideos && !wantPythonOnly && !wantCode;
+    const useCsvTools = !!sessionCsvRows && !wantPythonOnly && !wantCode && !capturedCsv && !useYoutubeTools;
     const useCodeExecution = wantPythonOnly || wantCode;
+    const needsBase64 = !!capturedCsv && wantPythonOnly;
 
     // ── Build prompt ─────────────────────────────────────────────────────────
-    // sessionSummary: auto-computed column stats, included with every message
     const sessionSummary = csvDataSummary || '';
-    // slimCsv: key columns only (text, type, metrics, engagement) as plain readable CSV
-    // ~6-10k tokens — Gemini reads it directly so it can answer from context or call tools
     const slimCsvBlock = sessionSlimCsv
       ? `\n\nFull dataset (key columns):\n\`\`\`csv\n${sessionSlimCsv}\n\`\`\``
       : '';
 
-    const csvPrefix = capturedCsv
-      ? needsBase64
-        // Python path: send base64 so Gemini can load it with pandas
+    let promptPrefix = '';
+    
+    if (capturedJson) {
+      promptPrefix = `[YouTube Channel JSON Loaded: "${jsonChannelName}" with ${capturedJson.videoCount} videos]\n\n---\n\n`;
+    } else if (capturedCsv) {
+      promptPrefix = needsBase64
         ? `[CSV File: "${capturedCsv.name}" | ${capturedCsv.rowCount} rows | Columns: ${capturedCsv.headers.join(', ')}]
 
 ${sessionSummary}${slimCsvBlock}
@@ -374,7 +416,6 @@ df = pd.read_csv(io.BytesIO(base64.b64decode("${capturedCsv.base64}")))
 ---
 
 `
-        // Standard path: plain CSV text — no encoding needed
         : `[CSV File: "${capturedCsv.name}" | ${capturedCsv.rowCount} rows | Columns: ${capturedCsv.headers.join(', ')}]
 
 ${sessionSummary}${slimCsvBlock}
@@ -382,14 +423,12 @@ ${sessionSummary}${slimCsvBlock}
 ---
 
 `
-      : sessionSummary
-      ? `[CSV columns: ${sessionCsvHeaders?.join(', ')}]\n\n${sessionSummary}\n\n---\n\n`
-      : '';
+    } else if (sessionSummary) {
+      promptPrefix = `[CSV columns: ${sessionCsvHeaders?.join(', ')}]\n\n${sessionSummary}\n\n---\n\n`;
+    }
 
-    // userContent  — displayed in bubble and stored in MongoDB (never contains base64)
-    // promptForGemini — sent to the Gemini API (may contain the full prefix)
-    const userContent = text || (images.length ? '(Image)' : '(CSV attached)');
-    const promptForGemini = csvPrefix + (text || (images.length ? 'What do you see in this image?' : 'Please analyze this CSV data.'));
+    const userContent = text || (images.length ? '(Image)' : capturedJson ? '(JSON attached)' : '(CSV attached)');
+    const promptForGemini = promptPrefix + (text || (images.length ? 'What do you see in this image?' : capturedJson ? 'Please analyze this YouTube channel data.' : 'Please analyze this CSV data.'));
 
     const userMsg = {
       id: `u-${Date.now()}`,
@@ -398,6 +437,7 @@ ${sessionSummary}${slimCsvBlock}
       timestamp: new Date().toISOString(),
       images: [...images],
       csvName: capturedCsv?.name || null,
+      jsonName: capturedJson?.name || null,
     };
 
     setMessages((m) => [...m, userMsg]);
@@ -405,14 +445,12 @@ ${sessionSummary}${slimCsvBlock}
     const capturedImages = [...images];
     setImages([]);
     setCsvContext(null);
+    setJsonContext(null);
     setStreaming(true);
 
-    // Store display text only — base64 is never persisted
     await saveMessage(sessionId, 'user', userContent, capturedImages.length ? capturedImages : null);
 
     const imageParts = capturedImages.map((img) => ({ mimeType: img.mimeType, data: img.data }));
-
-    // History: plain display text only — session summary handles CSV context on every message
     const history = messages
       .filter((m) => m.role === 'user' || m.role === 'model')
       .map((m) => ({ role: m.role, content: m.content || messageText(m) }));
@@ -430,22 +468,49 @@ ${sessionSummary}${slimCsvBlock}
     let structuredParts = null;
     let toolCharts = [];
     let toolCalls = [];
+    let specialResults = [];
 
     try {
-      if (useTools) {
-        // ── Function-calling path: Gemini picks tool + args, JS executes ──────
-        console.log('[Chat] useTools=true | rows:', sessionCsvRows.length, '| headers:', sessionCsvHeaders);
+      if (useYoutubeTools) {
+        // ── YouTube JSON tools path ──────────────────────────────────────────
+        console.log('[Chat] useYoutubeTools=true | videos:', sessionVideos.length);
+        const { text: answer, specialResults: results, toolCalls: calls } = await chatWithYoutubeTools(
+          history,
+          promptForGemini,
+          sessionVideos,
+          async (toolName, args) => executeYoutubeTool(toolName, args, sessionVideos, apiGenerateImage),
+          userContext
+        );
+        fullContent = answer;
+        specialResults = results || [];
+        toolCalls = calls || [];
+        
+        setMessages((m) =>
+          m.map((msg) =>
+            msg.id === assistantId
+              ? {
+                  ...msg,
+                  content: fullContent,
+                  specialResults: specialResults.length ? specialResults : undefined,
+                  toolCalls: toolCalls.length ? toolCalls : undefined,
+                }
+              : msg
+          )
+        );
+      } else if (useCsvTools) {
+        // ── CSV tools path ───────────────────────────────────────────────────
+        console.log('[Chat] useCsvTools=true | rows:', sessionCsvRows.length);
         const { text: answer, charts: returnedCharts, toolCalls: returnedCalls } = await chatWithCsvTools(
           history,
           promptForGemini,
           sessionCsvHeaders,
-          (toolName, args) => executeTool(toolName, args, sessionCsvRows)
+          (toolName, args) => executeTool(toolName, args, sessionCsvRows),
+          userContext
         );
         fullContent = answer;
         toolCharts = returnedCharts || [];
         toolCalls = returnedCalls || [];
-        console.log('[Chat] returnedCharts:', JSON.stringify(toolCharts));
-        console.log('[Chat] toolCalls:', toolCalls.map((t) => t.name));
+        
         setMessages((m) =>
           m.map((msg) =>
             msg.id === assistantId
@@ -460,7 +525,7 @@ ${sessionSummary}${slimCsvBlock}
         );
       } else {
         // ── Streaming path: code execution or search ─────────────────────────
-        for await (const chunk of streamChat(history, promptForGemini, imageParts, useCodeExecution)) {
+        for await (const chunk of streamChat(history, promptForGemini, imageParts, useCodeExecution, userContext)) {
           if (abortRef.current) break;
           if (chunk.type === 'text') {
             fullContent += chunk.text;
@@ -493,7 +558,6 @@ ${sessionSummary}${slimCsvBlock}
       );
     }
 
-    // Save plain text + any tool charts to DB
     const savedContent = structuredParts
       ? structuredParts.filter((p) => p.type === 'text').map((p) => p.text).join('\n')
       : fullContent;
@@ -534,7 +598,7 @@ ${sessionSummary}${slimCsvBlock}
       {/* ── Sidebar ──────────────────────────────── */}
       <aside className="chat-sidebar">
         <div className="sidebar-top">
-          <h1 className="sidebar-title">Chat</h1>
+          <h1 className="sidebar-title">YouTube AI</h1>
           <button className="new-chat-btn" onClick={handleNewChat}>
             + New Chat
           </button>
@@ -575,7 +639,9 @@ ${sessionSummary}${slimCsvBlock}
         </div>
 
         <div className="sidebar-footer">
-          <span className="sidebar-username">{username}</span>
+          <span className="sidebar-username">
+            {firstName ? `${firstName} ${lastName}` : username}
+          </span>
           <button onClick={onLogout} className="sidebar-logout">
             Log out
           </button>
@@ -587,6 +653,11 @@ ${sessionSummary}${slimCsvBlock}
         <>
         <header className="chat-header">
           <h2 className="chat-header-title">{activeSession?.title ?? 'New Chat'}</h2>
+          {sessionVideos && (
+            <span className="chat-header-badge">
+              📺 {jsonChannelName} ({sessionVideos.length} videos)
+            </span>
+          )}
         </header>
 
         <div
@@ -598,16 +669,23 @@ ${sessionSummary}${slimCsvBlock}
           {messages.map((m) => (
             <div key={m.id} className={`chat-msg ${m.role}`}>
               <div className="chat-msg-meta">
-                <span className="chat-msg-role">{m.role === 'user' ? username : 'Lisa'}</span>
+                <span className="chat-msg-role">{m.role === 'user' ? (firstName || username) : 'YouTube AI'}</span>
                 <span className="chat-msg-time">
                   {new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
               </div>
 
-              {/* CSV badge on user messages */}
+              {/* CSV badge */}
               {m.csvName && (
                 <div className="msg-csv-badge">
                   📄 {m.csvName}
+                </div>
+              )}
+
+              {/* JSON badge */}
+              {m.jsonName && (
+                <div className="msg-json-badge">
+                  📺 {m.jsonName}
                 </div>
               )}
 
@@ -648,14 +726,14 @@ ${sessionSummary}${slimCsvBlock}
                       <div key={i} className="tool-call-item">
                         <span className="tool-call-name">{tc.name}</span>
                         <span className="tool-call-args">{JSON.stringify(tc.args)}</span>
-                        {tc.result && !tc.result._chartType && (
+                        {tc.result && !tc.result._chartType && !tc.result._cardType && (
                           <span className="tool-call-result">
                             → {JSON.stringify(tc.result).slice(0, 200)}
                             {JSON.stringify(tc.result).length > 200 ? '…' : ''}
                           </span>
                         )}
-                        {tc.result?._chartType && (
-                          <span className="tool-call-result">→ rendered chart</span>
+                        {(tc.result?._chartType || tc.result?._cardType) && (
+                          <span className="tool-call-result">→ rendered below</span>
                         )}
                       </div>
                     ))}
@@ -663,7 +741,7 @@ ${sessionSummary}${slimCsvBlock}
                 </details>
               )}
 
-              {/* Engagement charts from tool calls */}
+              {/* CSV engagement charts */}
               {m.charts?.map((chart, ci) =>
                 chart._chartType === 'engagement' ? (
                   <EngagementChart
@@ -673,6 +751,36 @@ ${sessionSummary}${slimCsvBlock}
                   />
                 ) : null
               )}
+
+              {/* YouTube special results */}
+              {m.specialResults?.map((result, ri) => {
+                if (result._chartType === 'metric_vs_time') {
+                  return (
+                    <MetricChart
+                      key={ri}
+                      data={result.data}
+                      metric={result.metric}
+                      chartType={result.chartType}
+                      title={result.title}
+                    />
+                  );
+                }
+                if (result._cardType === 'video') {
+                  return <VideoCard key={ri} video={result} />;
+                }
+                if (result._cardType === 'generated_image') {
+                  return (
+                    <ImageLightbox
+                      key={ri}
+                      image={result.image}
+                      mimeType={result.mimeType}
+                      prompt={result.prompt}
+                      revisedPrompt={result.revisedPrompt}
+                    />
+                  );
+                }
+                return null;
+              })}
 
               {/* Search sources */}
               {m.grounding?.groundingChunks?.length > 0 && (
@@ -699,7 +807,7 @@ ${sessionSummary}${slimCsvBlock}
           <div ref={bottomRef} />
         </div>
 
-        {dragOver && <div className="chat-drop-overlay">Drop CSV or images here</div>}
+        {dragOver && <div className="chat-drop-overlay">Drop CSV, JSON, or images here</div>}
 
         {/* ── Input area ── */}
         <div className="chat-input-area">
@@ -712,6 +820,18 @@ ${sessionSummary}${slimCsvBlock}
                 {csvContext.rowCount} rows · {csvContext.headers.length} cols
               </span>
               <button className="csv-chip-remove" onClick={() => setCsvContext(null)} aria-label="Remove CSV">×</button>
+            </div>
+          )}
+
+          {/* JSON chip */}
+          {jsonContext && (
+            <div className="json-chip">
+              <span className="json-chip-icon">📺</span>
+              <span className="json-chip-name">{jsonContext.name}</span>
+              <span className="json-chip-meta">
+                {jsonContext.videoCount} videos
+              </span>
+              <button className="json-chip-remove" onClick={() => { setJsonContext(null); setSessionVideos(null); }} aria-label="Remove JSON">×</button>
             </div>
           )}
 
@@ -731,7 +851,7 @@ ${sessionSummary}${slimCsvBlock}
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*,.csv,text/csv"
+            accept="image/*,.csv,text/csv,.json,application/json"
             multiple
             style={{ display: 'none' }}
             onChange={handleFileSelect}
@@ -743,14 +863,14 @@ ${sessionSummary}${slimCsvBlock}
               className="attach-btn"
               onClick={() => fileInputRef.current?.click()}
               disabled={streaming}
-              title="Attach image or CSV"
+              title="Attach image, CSV, or JSON"
             >
               📎
             </button>
             <input
               ref={inputRef}
               type="text"
-              placeholder="Ask a question, request analysis, or write & run code…"
+              placeholder="Ask about your YouTube channel data, generate images, or analyze metrics…"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && handleSend()}
@@ -764,7 +884,7 @@ ${sessionSummary}${slimCsvBlock}
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!input.trim() && !images.length && !csvContext}
+                disabled={!input.trim() && !images.length && !csvContext && !jsonContext}
               >
                 Send
               </button>

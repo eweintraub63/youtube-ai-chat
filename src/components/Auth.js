@@ -7,6 +7,8 @@ export default function Auth({ onLogin }) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -17,15 +19,24 @@ export default function Auth({ onLogin }) {
     try {
       const name = username.trim().toLowerCase();
       if (mode === 'create') {
-        await createUser(name, password, email.trim());
+        if (!firstName.trim() || !lastName.trim()) {
+          throw new Error('First name and last name are required');
+        }
+        await createUser(name, password, email.trim(), firstName.trim(), lastName.trim());
         setError('');
         setMode('login');
         setPassword('');
         setEmail('');
+        setFirstName('');
+        setLastName('');
       } else {
         const user = await findUser(name, password);
         if (!user) throw new Error('User not found or invalid password');
-        onLogin(user.username);
+        onLogin({
+          username: user.username,
+          firstName: user.firstName || '',
+          lastName: user.lastName || ''
+        });
       }
     } catch (err) {
       try {
@@ -43,10 +54,30 @@ export default function Auth({ onLogin }) {
     <div className="auth">
       <div className="auth-card">
         <div className="auth-header">
-          <h1>Chat</h1>
-          <p className="auth-subtitle">Yale · Modern</p>
+          <h1>YouTube AI Chat</h1>
+          <p className="auth-subtitle">Channel Analysis Assistant</p>
         </div>
         <form onSubmit={handleSubmit} className="auth-form">
+          {mode === 'create' && (
+            <div className="auth-name-row">
+              <input
+                type="text"
+                placeholder="First Name"
+                value={firstName}
+                onChange={(e) => setFirstName(e.target.value)}
+                required
+                autoComplete="given-name"
+              />
+              <input
+                type="text"
+                placeholder="Last Name"
+                value={lastName}
+                onChange={(e) => setLastName(e.target.value)}
+                required
+                autoComplete="family-name"
+              />
+            </div>
+          )}
           <input
             type="text"
             placeholder="Username"
